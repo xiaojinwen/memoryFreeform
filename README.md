@@ -117,6 +117,23 @@
 - 依赖：Compose BOM 2026.03.01 + miuix 0.8.8，`de.robv.android.xposed:api` 是
   `compileOnly`（运行时由 LSPosed 提供，不会打进 APK）
 
+## 捐赠支持
+
+如果这个项目对你有帮助，欢迎请开发者喝杯咖啡（完全自愿）：
+
+<table>
+<tr>
+<td align="center">
+<img src="docs/donate/wx.png" width="220" alt="微信支付收款码"><br>
+微信支付
+</td>
+<td align="center">
+<img src="docs/donate/zfb.jpg" width="220" alt="支付宝收款码"><br>
+支付宝
+</td>
+</tr>
+</table>
+
 ## 声明
 
 本项目仅供 Android 学习与研究使用。请确保在使用过程中遵守所在地区法律法规与软件使用条款。

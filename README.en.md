@@ -122,6 +122,23 @@ self-check files, current small-window geometry and the recent logcat lines.
 - Dependencies: Compose BOM 2026.03.01 + miuix 0.8.8; `de.robv.android.xposed:api` is
   `compileOnly` and provided at runtime by LSPosed
 
+## Donate
+
+If this project helps you, you are welcome to buy the developer a coffee (completely voluntary):
+
+<table>
+<tr>
+<td align="center">
+<img src="docs/donate/zfb.jpg" width="220" alt="Alipay QR code"><br>
+Alipay
+</td>
+<td align="center">
+<img src="docs/donate/wx.png" width="220" alt="WeChat Pay QR code"><br>
+WeChat Pay
+</td>
+</tr>
+</table>
+
 ## Disclaimer
 
 This project is for Android study and research only. Make sure to comply with the laws and
