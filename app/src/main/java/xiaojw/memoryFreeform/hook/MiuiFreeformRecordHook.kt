@@ -141,6 +141,9 @@ object MiuiFreeformRecordHook {
     /** ★ fix196l：正在关闭的 taskId → 事件时刻（onPreExitFreeform/onExitFreeform 标记）。 */
     private val closingTasks = ConcurrentHashMap<Int, Long>()
 
+    /** ★ fix196m：当前处于「最小化预览窗」态的 taskId（fromFreeformToMini 标记，restore/重开时清）。 */
+    private val miniTasks = ConcurrentHashMap<Int, Long>()
+
     // ---------------------------------------------------------------- 挂点
 
     private enum class Kind { RESIZE, REMOVE }
@@ -404,7 +407,45 @@ object MiuiFreeformRecordHook {
                     }
                 }
             }
+            // ★ fix196m：最小化 → 预览窗（mini freeform）标记 / 恢复普通小窗时解除
+            for (m in locateDeclared(cls, "fromFreeformToMini")) {
+                runCatching { m.isAccessible = true }
+                runCatching {
+                    XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            val id = param.args.getOrNull(0) as? Int ?: return
+                            miniTasks[id] = System.currentTimeMillis()
+                            runCatching { cancelWritesForTask(id, "进入预览窗") }
+                        }
+                    })
+                }
+            }
+            for (m in locateDeclared(cls, "restoreMiniToFreeformMode")) {
+                runCatching { m.isAccessible = true }
+                runCatching {
+                    XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            val id = param.args.getOrNull(0) as? Int ?: return
+                            miniTasks.remove(id)
+                            runCatching { cancelWritesForTask(id, "恢复普通小窗") }
+                        }
+                    })
+                }
+            }
         }.onFailure { log("installCloseSite: ${it.message}") }
+    }
+
+    /** 按 taskId 找到 freeformSeen 里的包并撤掉它的待写判定/缩放（mini 切换时用）。 */
+    private fun cancelWritesForTask(taskId: Int, why: String) {
+        for ((pkg, s) in freeformSeen) {
+            val tid = taskIdOf(s.task)
+            val rid = runCatching { XposedHelpers.callMethod(s.task, "getRootTaskId") as? Int }.getOrNull()
+            if (tid == taskId || rid == taskId) {
+                cancelBoundsJudge(pkg)
+                cancelScaleWrite(pkg)
+                probeMark("MINI-$why pkg=$pkg tid=$taskId → 清待写")
+            }
+        }
     }
 
     private fun taskIdOf(task: Any): Int? =
@@ -427,9 +468,59 @@ object MiuiFreeformRecordHook {
         return false
     }
 
+    /**
+     * ★ fix196m：**最小化后的预览窗（mini freeform，stack mode==1）不记几何**。
+     *
+     * 用户把小窗最小化后它会变成屏幕上的小预览卡片（MIUI `fromFreeformToMini`，
+     * stack 的 `mMiuiFreeFromWindowMode == 1`）；此时上划甩动关闭预览窗，Task bounds 会
+     * 停在屏幕最顶部/安全区外，旧逻辑会把这一帧当成"移动落定"写进记忆 —— 下次开窗
+     * 就出现在最顶部且越出安全范围。这里在判定/写盘/缩放/登记每一层都拦掉 mini 态。
+     *
+     * 查询：`task.mAtmService.mMiuiFreeFormManagerService.isInMiniFreeFormMode(rootTaskId)`（4.0；
+     * 3.0 stub 默认返回 false 时再退回 stack.getMiuiFreeFromWindowMode()==1）。
+     */
+    private fun isMiniMode(task: Any): Boolean {
+        // ① 事件标记（fromFreeformToMini 钩子；切 mini 的最早时刻就生效，不等 stack mode 落定）
+        fun flagHit(id: Int): Boolean {
+            val at = miniTasks[id] ?: return false
+            if (System.currentTimeMillis() - at < 600_000L) return true
+            miniTasks.remove(id)
+            return false
+        }
+        taskIdOf(task)?.let { if (flagHit(it)) return true }
+        runCatching {
+            val rid = XposedHelpers.callMethod(task, "getRootTaskId") as? Int
+            if (rid != null && flagHit(rid)) return true
+        }
+        val viaSvc = runCatching {
+            val atm = XposedHelpers.getObjectField(task, "mAtmService")
+            val svc = XposedHelpers.getObjectField(atm, "mMiuiFreeFormManagerService")
+            val id = XposedHelpers.callMethod(task, "getRootTaskId") as? Int ?: return@runCatching null
+            XposedHelpers.callMethod(svc, "isInMiniFreeFormMode", id) as? Boolean
+        }.getOrNull()
+        if (viaSvc == true) return true
+        // 兜底：从 stack 直接看 mode 字段（mMiuiFreeFromWindowMode == 1 即 mini）
+        return runCatching {
+            val atm = XposedHelpers.getObjectField(task, "mAtmService")
+            val svc = XposedHelpers.getObjectField(atm, "mMiuiFreeFormManagerService")
+            val id = XposedHelpers.callMethod(task, "getRootTaskId") as? Int ?: return@runCatching false
+            val stack = XposedHelpers.callMethod(svc, "getMiuiFreeFormActivityStackForMiuiFB", id)
+                ?: return@runCatching false
+            val mode = XposedHelpers.callMethod(stack, "getMiuiFreeFromWindowMode") as? Int
+            mode == 1 || XposedHelpers.callMethod(stack, "isInMiniFreeFormMode") == true
+        }.getOrDefault(false)
+    }
+
+    /** ★ fix196m 诊断：stack 的 MIUI window mode 值（0=normal /1=mini /2=normalPin /3=miniPin /-1=exit）。 */
+    private fun stackModeOf(task: Any): Int = runCatching {
+        val atm = XposedHelpers.getObjectField(task, "mAtmService")
+        val svc = XposedHelpers.getObjectField(atm, "mMiuiFreeFormManagerService")
+        val id = XposedHelpers.callMethod(task, "getRootTaskId") as? Int ?: return@runCatching -99
+        (XposedHelpers.callMethod(svc, "getMiuiFreeformMode", id) as? Int) ?: -98
+    }.getOrDefault(-97)
+
     /** 进入 freeform 模式 → 立即登记（bounds / 路由 / 手势监听），不等下一次 resize。 */
-    private fun onFreeformModeChanged(stat: Stat, param: XC_MethodHook.MethodHookParam) {
-        val mode = param.args.getOrNull(0) as? Int
+    private fun onFreeformModeChanged(stat: Stat, param: XC_MethodHook.MethodHookParam) {        val mode = param.args.getOrNull(0) as? Int
         val task = param.thisObject ?: return
         if (task.javaClass.name != "com.android.server.wm.Task") {
             stat.skip = "not-task"
@@ -455,7 +546,7 @@ object MiuiFreeformRecordHook {
         routeOf[pkg] = computeRoute(pkg, sz != null && sz[0] > sz[1])
         stat.applied.incrementAndGet()
         stat.skip = "register"
-        probeMark("MODE-FF pkg=$pkg bounds=${b.left},${b.top},${b.right},${b.bottom}")
+        probeMark("MODE-FF pkg=$pkg bounds=${b.left},${b.top},${b.right},${b.bottom} m=${stackModeOf(task)}")
     }
 
     /**
@@ -491,6 +582,12 @@ object MiuiFreeformRecordHook {
         if (isClosing(pkg, task)) {
             cancelScaleWrite(pkg)
             stat.skip = "closing"
+            return
+        }
+        // ★ fix196m：最小化预览窗态也会改缩放（动画卡片的缩放），不写。
+        if (isMiniMode(task)) {
+            cancelScaleWrite(pkg)
+            stat.skip = "mini"
             return
         }
 
@@ -584,6 +681,10 @@ object MiuiFreeformRecordHook {
             probeMark("SCALE-REJECT pkg=$pkg v=$scale via=$via（关闭中）")
             return
         }
+        if (isMiniMode(s.task)) {
+            probeMark("SCALE-REJECT pkg=$pkg v=$scale via=$via（预览窗态）")
+            return
+        }
         val sz = readDisplaySize()
         val land = sz != null && sz[0] > sz[1]
         val key = HookContract.memoryKey(pkg, land)
@@ -614,7 +715,10 @@ object MiuiFreeformRecordHook {
         birthAt[pkg] = nowMs
         lastGeomAt.remove(pkg)
         (param.args.getOrNull(0) as? Any)?.let { tk ->
-            taskIdOf(tk)?.let { closingTasks.remove(it) }
+            taskIdOf(tk)?.let { closingTasks.remove(it); miniTasks.remove(it) }
+            runCatching {
+                (XposedHelpers.callMethod(tk, "getRootTaskId") as? Int)?.let { miniTasks.remove(it) }
+            }
         }
         if (HookContract.rememberSizeEnabled()) {
             val sz = readDisplaySize()
@@ -673,7 +777,7 @@ object MiuiFreeformRecordHook {
         //   「开窗落对位置后，是谁又把它挪走了」——工具栏链路真机出现过 "先 200,700、
         //   7 秒后变回 162,261 默认"，只在记录钩子里留一行才看得见。
         if (methodName == "setBounds" && bChanged) {
-            probeMark("SETBOUNDS pkg=$pkg b=${b.left},${b.top},${b.right},${b.bottom}")
+            probeMark("SETBOUNDS pkg=$pkg b=${b.left},${b.top},${b.right},${b.bottom} m=${stackModeOf(task)} mini=${isMiniMode(task)}")
         }
 
         // ★ fix196k/l：抬手后 3s 内才落下来的最终 bounds（拖拽惯性 / 位移动画）也要触发判定；
@@ -682,6 +786,11 @@ object MiuiFreeformRecordHook {
             if (isClosing(pkg, task)) {
                 cancelBoundsJudge(pkg)
                 cancelScaleWrite(pkg)
+            } else if (isMiniMode(task)) {
+                // ★ fix196m：最小化后的预览窗几何（顶部/越界）一律不算用户移动
+                cancelBoundsJudge(pkg)
+                cancelScaleWrite(pkg)
+                probeMark("MINI pkg=$pkg bounds=${b.left},${b.top},${b.right},${b.bottom} m=${stackModeOf(task)} → 预览窗态，不排判定")
             } else if (!barFlags.containsKey(pkg)) {
                 val upAt = lastUpTs[pkg]
                 if (upAt != null && now - upAt in 0L..POST_GESTURE_REARM_MS) {
@@ -975,6 +1084,12 @@ object MiuiFreeformRecordHook {
             probeMark("BAR-UP 判定#$attempt pkg=$pkg 关闭中 → 不写（保留原记忆）")
             return
         }
+        // ★ fix196m：最小化预览窗态（mini freeform）→ 不写（甩动关闭会停在屏幕顶部/安全区外）。
+        if (isMiniMode(s.task)) {
+            upBounds.remove(pkg)
+            probeMark("BAR-UP 判定#$attempt pkg=$pkg 预览窗态 → 不写（保留原记忆）")
+            return
+        }
         val mode = runCatching { XposedHelpers.callMethod(s.task, "getWindowingMode") as? Int }
             .getOrNull()
         if (mode != null && mode != FREEFORM_MODE) {
@@ -1025,6 +1140,10 @@ object MiuiFreeformRecordHook {
         freeformSeen[pkg]?.task?.let { ft ->
             if (isClosing(pkg, ft)) {
                 probeMark("MOVE-REJECT pkg=$pkg 关闭中 → 不写")
+                return
+            }
+            if (isMiniMode(ft)) {
+                probeMark("MOVE-REJECT pkg=$pkg 预览窗态 → 不写")
                 return
             }
             val born = birthAt[pkg]
