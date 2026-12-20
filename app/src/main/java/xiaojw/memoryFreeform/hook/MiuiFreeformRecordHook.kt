@@ -96,17 +96,50 @@ object MiuiFreeformRecordHook {
     /** ★ fix195：拖动中实时写缩放的节流（fix194 口径）。 */
     private const val SCALE_LIVE_THROTTLE_MS = 150L
 
-    /** ★ fix195：UP 后第一次判定的延时。 */
-    private const val BAR_UP_JUDGE_DELAY_MS = 700L
+    /** ★ fix195：UP 后第一次判定的延时；★ fix196k 700→300ms（拖动落定要快，不能再等两三秒）。 */
+    private const val BAR_UP_JUDGE_DELAY_MS = 300L
+
+    /** ★ fix196k：几何静止多久才算落定（期间任何 bounds 变化都会重新计时）。 */
+    private const val SETTLE_STEP_MS = 250L
+
+    /** ★ fix196k：手势抬手后这么久内到达的 bounds 变化（拖拽惯性/位移动画落点）都算这次移动。 */
+    private const val POST_GESTURE_REARM_MS = 3_000L
+
+    /** ★ fix196l：窗口刚出生（MFFS onStartActivity）后这么久内的几何变化算入场/摆位动画，不写。 */
+    private const val BIRTH_GUARD_MS = 800L
+
+    /** ★ fix196l：关闭事件（onPreExitFreeform/onExitFreeform）标记有效期。 */
+    private const val CLOSING_TTL_MS = 3_000L
 
     /** ★ fix195：稳定确认的位移阈值（四边差都在内 = 落定）。 */
     private const val MOVE_STABLE_PX = 24
 
-    /** ★ fix195：稳定确认最多推迟次数（700ms × 3 ≈ 2.8s，覆盖惯性滑行）。 */
-    private const val BOUNDS_MAX_RETRY = 3
+    /** ★ fix195：稳定确认最多推迟次数（★ fix196k 3→6，配合 250ms 步长覆盖慢动画）。 */
+    private const val BOUNDS_MAX_RETRY = 6
 
     /** barFlags 超时保险（UP 事件丢失）：最多拦这么久。 */
     private const val BAR_FLAG_TIMEOUT_MS = 15_000L
+
+    /**
+     * ★ fix196j：**IME（软键盘）弹起期间不记几何**。
+     *
+     * 用户点小窗里的输入框 → 键盘弹出，MIUI 会把小窗上移/缩放腾地方；这时系统发出的
+     * bounds / scale 变化**不是用户拖出来的**，旧逻辑却因为「点输入框」也是一次 DOWN/UP
+     * 而走链路 P/S 把被键盘顶上去的位置写进记忆 —— 下次开窗就停在错误位置。
+     * 判据用系统真值 `ImeInsetsSourceProvider.isImeShowing()`（3.0 / 4.0 都在 services.jar，
+     * 反射取，不依赖 MIUI 私有方法）；收起后再留 [IME_TAIL_MS] 余波窗覆盖回弹动画。
+     */
+    private const val IME_TAIL_MS = 1_500L
+    @Volatile private var imeLastAt = 0L
+
+    /** ★ fix196k：最近一次 bounds 变化时刻（pkg → ms）。判定只在「静止 ≥ SETTLE_STEP_MS」后落盘。 */
+    private val lastGeomAt = ConcurrentHashMap<String, Long>()
+
+    /** ★ fix196l：最近一次窗口出生（MFFS onStartActivity）时刻（pkg → ms），出生动画期不写。 */
+    private val birthAt = ConcurrentHashMap<String, Long>()
+
+    /** ★ fix196l：正在关闭的 taskId → 事件时刻（onPreExitFreeform/onExitFreeform 标记）。 */
+    private val closingTasks = ConcurrentHashMap<Int, Long>()
 
     // ---------------------------------------------------------------- 挂点
 
@@ -235,6 +268,9 @@ object MiuiFreeformRecordHook {
         }
         writeHandler.post { migrateSbMemory() }
         installScaleSites(lpparam)
+        installModeSite(lpparam)
+        installImeSite(lpparam)
+        installCloseSite(lpparam)
         startFlusher()
         log("installed record hook(fix195): ${stats.values.count { it.inst > 0 }}/${SITES.size} sites")
     }
@@ -289,6 +325,140 @@ object MiuiFreeformRecordHook {
     }
 
     /**
+     * ★ fix196：**进入小窗那一刻就登记**（`Task.setMiuiFreeformMode(IZZ)` after）。
+     *
+     * 为什么需要它：`freeformSeen` 原来只在 resize 类回调里登记。4.0 的启动链路里，
+     * 任务先以 fullscreen 建出来、再被切成小窗，**切模式本身不发 resize** —— 于是
+     * 「窗口明明在屏幕上，freeformSeen 里却没有它」（真机探针：
+     * `BAR-DOWN seen=com.tencent.mm:no-ff|com.coolapk.market:no-ff`，两个都是已关闭的旧 task），
+     * 手势 DOWN 就标不上 barFlags，后续 UP 判定整条链不启动 = 位置记不住。
+     *
+     * 这个挂点 3.0 / 4.0 签名一致（`(IZZ)V`，两个 ROM 的 services.jar 都核过），
+     * 所以两个版本都装；只是多一个「进小窗即登记」的入口，不改变原有任何写盘时机。
+     */
+    private fun installModeSite(lpparam: XC_LoadPackage.LoadPackageParam) {
+        runCatching {
+            val cls = XposedHelpers.findClass("com.android.server.wm.Task", lpparam.classLoader)
+            val stat = stats.getOrPut("Task.setMiuiFreeformMode") { Stat() }
+            for (m in locateDeclared(cls, "setMiuiFreeformMode")) {
+                runCatching { m.isAccessible = true }
+                runCatching {
+                    XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            stat.calls.incrementAndGet()
+                            runCatching { onFreeformModeChanged(stat, param) }
+                        }
+                    })
+                    stat.inst++
+                }.onFailure { log("Task.setMiuiFreeformMode: hook failed ${it.message}") }
+            }
+        }.onFailure { log("Task.setMiuiFreeformMode: class not found") }
+    }
+
+    /**
+     * ★ fix196j：IME 框体调整钩子（4.0）。
+     * `MiuiFreeFormManagerService.adjustFrameForImeInFreeform` 只在「IME 可见 + 目标是本小窗 +
+     * 该 stack 需要避让键盘」时才被调用 —— 一调用就记下 IME 时刻，比事后查 isImeShowing()
+     * 更早，能盖住键盘动画期间的几何变化。
+     */
+    private fun installImeSite(lpparam: XC_LoadPackage.LoadPackageParam) {
+        runCatching {
+            val cls = XposedHelpers.findClass(
+                "com.android.server.wm.MiuiFreeFormManagerService", lpparam.classLoader
+            )
+            for (m in locateDeclared(cls, "adjustFrameForImeInFreeform")) {
+                runCatching { m.isAccessible = true }
+                runCatching {
+                    XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            imeLastAt = System.currentTimeMillis()
+                        }
+                    })
+                }
+            }
+        }.onFailure { log("installImeSite: ${it.message}") }
+    }
+
+    /**
+     * ★ fix196l：**关闭事件钩子** —— 关窗（上划关闭 / 点叉 / 系统退出）一开始就把 taskId 记进
+     * [closingTasks]，判定/写盘看到就直接放弃。fix196k 把判定提速到 ~300ms 后，关闭动效里的
+     * 中间帧会在 mode 还没翻成非 freeform 之前被判成"移动落定"写进记忆（真机：
+     * `BAR-UP 开始 → 312ms 后 WRITE MAIN` 写进了关闭动画的中间矩形）。这个钩子 + 判定里再查
+     * `Task.isMiuiFreeformExiting()` 双保险，补回原来靠"慢"换来的保护。
+     */
+    private fun installCloseSite(lpparam: XC_LoadPackage.LoadPackageParam) {
+        runCatching {
+            val cls = XposedHelpers.findClass(
+                "com.android.server.wm.MiuiFreeFormManagerService", lpparam.classLoader
+            )
+            for (nm in listOf("onPreExitFreeform", "onExitFreeform")) {
+                for (m in locateDeclared(cls, nm)) {
+                    runCatching { m.isAccessible = true }
+                    runCatching {
+                        XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                            override fun beforeHookedMethod(param: MethodHookParam) {
+                                val id = param.args.getOrNull(0) as? Int ?: return
+                                closingTasks[id] = System.currentTimeMillis()
+                            }
+                        })
+                    }
+                }
+            }
+        }.onFailure { log("installCloseSite: ${it.message}") }
+    }
+
+    private fun taskIdOf(task: Any): Int? =
+        runCatching { XposedHelpers.getIntField(task, "mTaskId") }.getOrNull()
+
+    /** ★ fix196l：这个 task 是不是正在关闭（关闭事件标记 或 系统 exiting 标志）。 */
+    private fun isClosing(pkg: String?, task: Any): Boolean {
+        val now = System.currentTimeMillis()
+        taskIdOf(task)?.let { id ->
+            val at = closingTasks[id]
+            if (at != null) {
+                if (now - at < CLOSING_TTL_MS) return true
+                closingTasks.remove(id)
+            }
+        }
+        val exiting = runCatching {
+            XposedHelpers.callMethod(task, "isMiuiFreeformExiting") as? Boolean
+        }.getOrNull()
+        if (exiting == true) return true
+        return false
+    }
+
+    /** 进入 freeform 模式 → 立即登记（bounds / 路由 / 手势监听），不等下一次 resize。 */
+    private fun onFreeformModeChanged(stat: Stat, param: XC_MethodHook.MethodHookParam) {
+        val mode = param.args.getOrNull(0) as? Int
+        val task = param.thisObject ?: return
+        if (task.javaClass.name != "com.android.server.wm.Task") {
+            stat.skip = "not-task"
+            return
+        }
+        // ★ fix196g：`Task.setMiuiFreeformMode(IZZ)` 的 arg0 是 **MIUI 自己的 freeformMode 枚举**
+        //   （进小窗=1，退出/其它=-1、0…），**不是 windowingMode 5** —— fix196 原来写的是
+        //   `mode != FREEFORM_MODE(5)`，结果这个挂点一次都没登记过（真机探针：
+        //   `Task.setMiuiFreeformMode calls=12 applied=0 skip=mode=-1`）。
+        //   改判「调用后 task 是否真处于 freeform windowingMode(5)」，与枚举取值解耦。
+        val wm = runCatching { XposedHelpers.callMethod(task, "getWindowingMode") as? Int }.getOrNull()
+        if (wm != FREEFORM_MODE) {
+            stat.skip = "mode=$mode wm=$wm"
+            return
+        }
+        val pkg = pkgOfTask(task) ?: run { stat.skip = "no-pkg"; return }
+        ensurePointerListener(task)
+        val b = boundsOf(task) ?: run { stat.skip = "no-bounds"; return }
+        val now = System.currentTimeMillis()
+        val prev = freeformSeen[pkg]
+        freeformSeen[pkg] = Seen(task, Rect(b), prev?.at ?: now)
+        val sz = readDisplaySize()
+        routeOf[pkg] = computeRoute(pkg, sz != null && sz[0] > sz[1])
+        stat.applied.incrementAndGet()
+        stat.skip = "register"
+        probeMark("MODE-FF pkg=$pkg bounds=${b.left},${b.top},${b.right},${b.bottom}")
+    }
+
+    /**
      * ★ fix195：缩放事件 → 链路 S。
      * 写入的**唯一门票**是"拖动期间的事件流"（[barFlags] 或抬手余波），一票两用：
      *  - 实时写（150ms 节流）：拖动中让调试浮层 `s` 跟着 `live` 走；
@@ -310,6 +480,19 @@ object MiuiFreeformRecordHook {
         stat.applied.incrementAndGet()
 
         if (pkg == null) { stat.skip = "no-pkg"; return }
+
+        // ★ fix196j：IME 弹起期间窗口被系统缩放/挪位，不是用户拖边角，不写缩放。
+        if (imeBlocked(pkg, task)) {
+            cancelScaleWrite(pkg)
+            stat.skip = "ime"
+            return
+        }
+        // ★ fix196l：关闭动效中也会发 setMiuiFreeformScale（回 1.0/中间值），不写。
+        if (isClosing(pkg, task)) {
+            cancelScaleWrite(pkg)
+            stat.skip = "closing"
+            return
+        }
 
         // ---- 值域闸：≥0.95 = 关窗/最小化动效还原 / 全屏假信号 → 清待写，永不写。
         //      非"正在拖"才清（用户自己把窗拉向很大时 barFlags 命中，是真拉伸不误伤）。
@@ -393,6 +576,14 @@ object MiuiFreeformRecordHook {
             probeMark("SCALE-REJECT pkg=$pkg v=$scale via=$via（mode=$mode 已非小窗）")
             return
         }
+        if (imeBlocked(pkg, s.task)) {
+            probeMark("SCALE-REJECT pkg=$pkg v=$scale via=$via（IME 弹起/余波）")
+            return
+        }
+        if (isClosing(pkg, s.task)) {
+            probeMark("SCALE-REJECT pkg=$pkg v=$scale via=$via（关闭中）")
+            return
+        }
         val sz = readDisplaySize()
         val land = sz != null && sz[0] > sz[1]
         val key = HookContract.memoryKey(pkg, land)
@@ -418,6 +609,13 @@ object MiuiFreeformRecordHook {
         cancelScaleWrite(pkg)
         cancelBoundsJudge(pkg)
         lastUpTs.remove(pkg)
+        // ★ fix196k/l：记下出生时刻（入场/摆位动画期不判定），并清掉该 task 的"关闭中"标记。
+        val nowMs = System.currentTimeMillis()
+        birthAt[pkg] = nowMs
+        lastGeomAt.remove(pkg)
+        (param.args.getOrNull(0) as? Any)?.let { tk ->
+            taskIdOf(tk)?.let { closingTasks.remove(it) }
+        }
         if (HookContract.rememberSizeEnabled()) {
             val sz = readDisplaySize()
             val land = sz != null && sz[0] > sz[1]
@@ -465,8 +663,32 @@ object MiuiFreeformRecordHook {
         val b = boundsOf(task) ?: run { stat.skip = "no-bounds"; return }
         val now = System.currentTimeMillis()
         val prevSeen = freeformSeen[pkg]
+        val methodName = (param.method as? java.lang.reflect.Method)?.name
         freeformSeen[pkg] = Seen(task, Rect(b), prevSeen?.at ?: now)
         stat.applied.incrementAndGet()
+
+        val bChanged = prevSeen?.bounds != Rect(b)
+        if (bChanged) lastGeomAt[pkg] = now
+        // ★ fix196c：`setBounds` 帧逐条记下来（只在几何真的变化时），用于回答
+        //   「开窗落对位置后，是谁又把它挪走了」——工具栏链路真机出现过 "先 200,700、
+        //   7 秒后变回 162,261 默认"，只在记录钩子里留一行才看得见。
+        if (methodName == "setBounds" && bChanged) {
+            probeMark("SETBOUNDS pkg=$pkg b=${b.left},${b.top},${b.right},${b.bottom}")
+        }
+
+        // ★ fix196k/l：抬手后 3s 内才落下来的最终 bounds（拖拽惯性 / 位移动画）也要触发判定；
+        //   但**关闭动效**里的帧不再重排判定（原先重排会提前把关闭中间帧写进记忆）。
+        if (bChanged) {
+            if (isClosing(pkg, task)) {
+                cancelBoundsJudge(pkg)
+                cancelScaleWrite(pkg)
+            } else if (!barFlags.containsKey(pkg)) {
+                val upAt = lastUpTs[pkg]
+                if (upAt != null && now - upAt in 0L..POST_GESTURE_REARM_MS) {
+                    scheduleBoundsJudge(pkg, 0, SETTLE_STEP_MS)
+                }
+            }
+        }
 
         val sz = readDisplaySize()
         val land = sz != null && sz[0] > sz[1]
@@ -480,7 +702,6 @@ object MiuiFreeformRecordHook {
             }
         }
 
-        val methodName = (param.method as? java.lang.reflect.Method)?.name
         // ★ fix124：出生帧学「系统默认几何」（Task.resize 是我们 am task resize 的通道，不学）。
         if (prevSeen == null && methodName != "resize") {
             maybeLearnDefault(pkg, Rect(b), sz, land)
@@ -690,17 +911,35 @@ object MiuiFreeformRecordHook {
         scheduleBoundsJudge(pkg, 0)
     }
 
-    private fun scheduleBoundsJudge(pkg: String, attempt: Int) {
+    private fun scheduleBoundsJudge(pkg: String, attempt: Int, delayMs: Long = BAR_UP_JUDGE_DELAY_MS) {
         boundsTasks.remove(pkg)?.let { writeHandler.removeCallbacks(it) }
         val r = Runnable { boundsJudge(pkg, attempt) }
         boundsTasks[pkg] = r
-        writeHandler.postDelayed(r, BAR_UP_JUDGE_DELAY_MS)
+        writeHandler.postDelayed(r, delayMs)
     }
 
     private fun cancelBoundsJudge(pkg: String) {
         boundsTasks.remove(pkg)?.let { writeHandler.removeCallbacks(it) }
         upBounds.remove(pkg)
     }
+
+    /** ★ fix196j：读系统真值「输入法是否正在显示」（Task → DisplayContent → InsetsStateController）。 */
+    private fun isImeShowingOn(task: Any): Boolean = runCatching {
+        val dc = XposedHelpers.callMethod(task, "getDisplayContent")
+        val isc = XposedHelpers.callMethod(dc, "getInsetsStateController")
+        val p = XposedHelpers.callMethod(isc, "getImeSourceProvider")
+        XposedHelpers.callMethod(p, "isImeShowing") as? Boolean
+    }.getOrNull() == true
+
+    /** ★ fix196j：IME 弹起中，或刚收起 [IME_TAIL_MS] 内（回弹动画帧）→ 这段时间的几何/缩放不落盘。 */
+    private fun imeBlocked(pkg: String?, task: Any? = null): Boolean = runCatching {
+        val t = task ?: pkg?.let { freeformSeen[it]?.task }
+            ?: freeformSeen.values.firstOrNull()?.task
+        val showing = t != null && isImeShowingOn(t)
+        val now = System.currentTimeMillis()
+        if (showing) imeLastAt = now
+        showing || now - imeLastAt < IME_TAIL_MS
+    }.getOrDefault(false)
 
     /**
      * ★ fix195：链路 P 判定 —— bounds 的唯一写入时机。
@@ -723,6 +962,19 @@ object MiuiFreeformRecordHook {
             probeMark("BAR-UP 判定#$attempt pkg=$pkg 窗口已无 → 不写")
             return
         }
+        val now = System.currentTimeMillis()
+        // ★ fix196j：IME 弹起/刚收起 → 窗口是被键盘挪的，不是用户拖的，不写。
+        if (imeBlocked(pkg, s.task)) {
+            upBounds.remove(pkg)
+            probeMark("BAR-UP 判定#$attempt pkg=$pkg IME 弹起/余波 → 不写")
+            return
+        }
+        // ★ fix196l：关闭动效中（上划关闭/点叉）→ 绝不写，保留原记忆。
+        if (isClosing(pkg, s.task)) {
+            upBounds.remove(pkg)
+            probeMark("BAR-UP 判定#$attempt pkg=$pkg 关闭中 → 不写（保留原记忆）")
+            return
+        }
         val mode = runCatching { XposedHelpers.callMethod(s.task, "getWindowingMode") as? Int }
             .getOrNull()
         if (mode != null && mode != FREEFORM_MODE) {
@@ -730,27 +982,57 @@ object MiuiFreeformRecordHook {
             probeMark("BAR-UP 判定#$attempt pkg=$pkg mode=$mode → 关闭，不写（保留原记忆）")
             return
         }
-        val nowB = runCatching { boundsOf(s.task) }.getOrNull()
-        if (nowB == null) { upBounds.remove(pkg); return }
-        val up0 = upBounds[pkg]
-        val stable = up0 == null || (
-            abs(nowB.left - up0.left) <= MOVE_STABLE_PX &&
-                abs(nowB.top - up0.top) <= MOVE_STABLE_PX &&
-                abs(nowB.right - up0.right) <= MOVE_STABLE_PX &&
-                abs(nowB.bottom - up0.bottom) <= MOVE_STABLE_PX
-            )
-        if (!stable && attempt < BOUNDS_MAX_RETRY) {
-            probeMark("BAR-UP 判定#$attempt pkg=$pkg 未落定(${nowB.left},${nowB.top} vs " +
-                "${up0.left},${up0.top}) → 推迟")
-            scheduleBoundsJudge(pkg, attempt + 1)
+        // ★ fix196l：窗口刚出生（入场/摆位动画未完）→ 稍后再说，别把动画中间帧写进去。
+        val born = birthAt[pkg]
+        if (born != null && now - born < BIRTH_GUARD_MS) {
+            if (attempt < BOUNDS_MAX_RETRY) {
+                val wait = (BIRTH_GUARD_MS - (now - born)).coerceAtLeast(80L)
+                probeMark("BAR-UP 判定#$attempt pkg=$pkg 出生动画中 → 再等 ${wait}ms")
+                scheduleBoundsJudge(pkg, attempt + 1, wait)
+                return
+            }
+        }
+        // ★ fix196k：几何必须**静止 ≥ SETTLE_STEP_MS** 才算落定（期间任何 bounds 变化都重新计时）。
+        //   MIUI 拖动时 Task bounds 常在松手后才提交；旧逻辑拿 UP 快照比要么白等 2.8s、
+        //   要么把旧值写进去；而一刀切"300ms 就写"又会把关闭/入场动画的中间帧写进记忆
+        //   （fix196k 真机翻车点）。静止门槛 + 关闭/出生守卫三者配合：普通拖动仍 ~0.3-0.5s 落盘。
+        val lastCh = lastGeomAt[pkg] ?: 0L
+        if (now - lastCh < SETTLE_STEP_MS && attempt < BOUNDS_MAX_RETRY) {
+            probeMark("BAR-UP 判定#$attempt pkg=$pkg 几何仍在变 → 再等 ${SETTLE_STEP_MS}ms")
+            scheduleBoundsJudge(pkg, attempt + 1, SETTLE_STEP_MS)
             return
         }
+        val nowB = runCatching { boundsOf(s.task) }.getOrNull()
+        if (nowB == null) { upBounds.remove(pkg); return }
         upBounds.remove(pkg)
         flushMove(pkg, Rect(nowB))
     }
 
+    /** ★ fix196e：这个矩形是不是"学得的默认几何"（当前方向）。 */
+    private fun isDefaultRect(r: Rect, land: Boolean): Boolean {
+        val d = HookContract.readMemoryRect(
+            HookContract.DEFAULT_RECT_PATH, HookContract.defaultKey(land)
+        ) ?: return false
+        return r.left == d[0] && r.top == d[1] && r.right == d[2] && r.bottom == d[3]
+    }
+
     /** 链路 P 落盘（clamp + 闸后写主记忆）。 */
     private fun flushMove(pkg: String, rectIn: Rect) {
+        if (imeBlocked(pkg)) {
+            probeMark("MOVE-REJECT pkg=$pkg IME 弹起/余波 → 不写")
+            return
+        }
+        freeformSeen[pkg]?.task?.let { ft ->
+            if (isClosing(pkg, ft)) {
+                probeMark("MOVE-REJECT pkg=$pkg 关闭中 → 不写")
+                return
+            }
+            val born = birthAt[pkg]
+            if (born != null && System.currentTimeMillis() - born < BIRTH_GUARD_MS) {
+                probeMark("MOVE-REJECT pkg=$pkg 出生动画中 → 不写")
+                return
+            }
+        }
         val w = rectIn.width()
         val h = rectIn.height()
         if (w < MIN_SIDE || h < MIN_SIDE) {
@@ -790,6 +1072,27 @@ object MiuiFreeformRecordHook {
             if (fitted != null) out = Rect(fitted[0], fitted[1], fitted[2], fitted[3])
         }
         val key = route.second
+        // ★ fix196k：与现有记忆相同 → 不必写（点一下/无位移的抬手不要产生写盘与误判）。
+        val oldMem = HookContract.readMemoryRect(route.first, key)
+        if (oldMem != null && oldMem[0] == out.left && oldMem[1] == out.top &&
+            oldMem[2] == out.right && oldMem[3] == out.bottom
+        ) {
+            probeMark("WRITE-SKIP $key 未变化(${out.left},${out.top},${out.right},${out.bottom})")
+            return
+        }
+        // ★ fix196e：**不让"默认矩形"覆盖已有记忆**。工具栏/系统把窗口摆回默认位置后，
+        //   一次点按就会走到这里把默认值写进记忆（真机：`WRITE MAIN com.coolapk.market=
+        //   162,261,1242,1989`），"记住的位置"于是被永久改成默认值。这里挡住：
+        //   新值 == 学得的默认矩形、而记忆里已有不同值 ⇒ 不写、保留原记忆。
+        if (isDefaultRect(out, land)) {
+            val old = HookContract.readMemoryRect(route.first, key)
+            if (old != null && (old[0] != out.left || old[1] != out.top ||
+                    old[2] != out.right || old[3] != out.bottom)) {
+                probeMark("WRITE-SKIP $key=默认矩形 ${out.left},${out.top},${out.right},${out.bottom}" +
+                    "（保留原记忆 ${old[0]},${old[1]},${old[2]},${old[3]}）")
+                return
+            }
+        }
         HookContract.putMemoryRect(route.first, key, "${out.left},${out.top},${out.right},${out.bottom}")
         written.incrementAndGet()
         lastPkg = pkg
@@ -902,13 +1205,21 @@ object MiuiFreeformRecordHook {
         return v
     }
 
+    /**
+     * ★ fix196：`getWindowingMode` 取不到时（4.0 上个别 Task 子类/时机反射为空）退到
+     * `inFreeformWindowingMode()` —— 两者在 AOSP 里同义，多一道兜底不会误判。
+     */
     private fun isFreeformTask(t: Any): Boolean {
         val m = runCatching { XposedHelpers.callMethod(t, "getWindowingMode") as? Int }.getOrNull()
-        return m == FREEFORM_MODE
+        if (m != null) return m == FREEFORM_MODE
+        return runCatching { XposedHelpers.callMethod(t, "inFreeformWindowingMode") as? Boolean }
+            .getOrNull() == true
     }
 
+    /** ★ fix196：4.0 上 `Task.getBounds()` 反射失败时退到 `getRawBounds()`（4.0 新方法）。 */
     private fun boundsOf(t: Any): Rect? {
-        return runCatching { XposedHelpers.callMethod(t, "getBounds") as? Rect }.getOrNull()
+        runCatching { XposedHelpers.callMethod(t, "getBounds") as? Rect }.getOrNull()?.let { return it }
+        return runCatching { XposedHelpers.callMethod(t, "getRawBounds") as? Rect }.getOrNull()
     }
 
     private fun pkgOfTask(t: Any): String? {
@@ -1096,6 +1407,8 @@ object MiuiFreeformRecordHook {
                     sb.append("MFFS.onStartActivity ${stats["MFFS.onStartActivity"] ?: Stat()}\n")
                     sb.append("Task.setMiuiFreeformScale " +
                         "${stats["Task.setMiuiFreeformScale"] ?: Stat()}\n")
+                    sb.append("Task.setMiuiFreeformMode " +
+                        "${stats["Task.setMiuiFreeformMode"] ?: Stat()}\n")
                     val f = File(HookContract.RECORD_STATE_PATH)
                     val tmp = File(HookContract.RECORD_STATE_PATH + ".tmp")
                     tmp.writeText(sb.toString())

@@ -76,6 +76,12 @@ class HookEntry : IXposedHookLoadPackage {
             // ★ fix66：把"小窗位置记录"从 App 进程搬进 system_server —— 不管谁开的窗、
             //   不管 App 在不在，拖完/缩放完/关窗时直接落盘，不必每秒轮询。
             MiuiFreeformRecordHook.install(lpparam)
+            // ★ fix196：HyperOS 4.0 专用兼容层。4.0 新增了「系统自己记住小窗位置」的通道
+            //   （LaunchParamsController.hasFreeformDesktopMemory / getFreeformLastPosition /
+            //   getFreeformLastScale），启动时会把我们用 3.0 钩子注入的几何**覆盖**掉 ——
+            //   所以 4.0 上要让这条通道返回我们的记忆。3.0 上本层不安装（内部按版本自判），
+            //   原有钩子一个都没删、行为不变。
+            MiuiFreeformOs4Compat.install(lpparam)
             startActiveHeartbeat()
             XposedBridge.log(TAG + "hook installed in " + lpparam.processName)
         }.onFailure {

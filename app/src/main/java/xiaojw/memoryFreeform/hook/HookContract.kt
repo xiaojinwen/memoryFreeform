@@ -544,6 +544,15 @@ object HookContract {
      */
     const val RECORD_STATE_PATH = "/data/system/memoryfreeform_record.state"
 
+    /**
+     * ★ fix196：**HyperOS 4.0 兼容层自检**（hook 写、App 可读）。
+     *
+     * 4.0 的「系统小窗记忆通道」由 [MiuiFreeformOs4Compat] 接管，装没装上、命中几次
+     * 只能看这里：`profile=os4(...)` / `installed=N` / `calls=` / `posHits=` / `scaleHits=`。
+     * 3.0 上 `profile=os3-or-below(...)`、`installed=0`，属预期（兼容层不安装）。
+     */
+    const val OS4_STATE_PATH = "/data/system/memoryfreeform_os4.state"
+
     /** 小窗 App 的包名（广播定向用） */
     const val APP_PKG = "xiaojw.memoryFreeform"
 }

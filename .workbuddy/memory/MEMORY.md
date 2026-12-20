@@ -61,6 +61,26 @@
   拖角 scale `0.526→0.725` ✅ 且随后关窗的 1.0 未污染记忆（`SCALE-EXIT v=1.0 → 清缩放待写`）。
 - ★ 已知观察点：多窗并排时一次触摸会给所有活窗置标记，互相"让位"靠最后一轮 UP 兜住 —— 如异常先看 `record.state.moved` 探针。
 
+## ★ fix196（2026-12-21，现役）：HyperOS 4.0 兼容 + 侧边栏/IME/位置记录修复
+- **4.0 关键差异**：`LaunchParams` 新增 `mBoundsSet`，BirthHook 注入后必须置 true（3.0 无此字段，setBooleanField 异常吞掉）。
+- **新增 `MiuiFreeformOs4Compat`**（只在 OS4 装：SDK≥37 或 `ro.mi.os.version.name` 为 OS4/OS5；3.0 不装）：
+  - 接管系统记忆通道 `LaunchParamsController.hasFreeformDesktopMemory / getFreeformLastPosition / getFreeformLastScale`；
+  - 挂 `DisplayContentStubImpl.setFreeformTaskInitialBounds`（mini freeform，实测未走到）；
+  - ★ 侧边栏打开后台 App 真实链路：`ActivityTaskSupervisorImpl.scheduleStartActivityFromRecents`
+    → `updateBoundsAndScaleByOptions(options, task)` → `MiuiFreeFormManagerService.onStartActivity(task, options, intent, pkg)`，
+    且进 `onStartActivity` 时 **task 已是 freeform、bounds=默认 `162,261`** ⇒ Os4Compat 在这两个 after 里压
+    options bounds/scale + 对 wm==5 且 bounds==默认（或不可见）的 task 直接 `setBounds(记忆)`；
+    另有 4s `launchWatch`（Task.setBounds 后若又变回默认矩形则改回记忆，仅此条件下动手）。
+  - 探针 `os4.state`: `lastPos` + `--- recent ---`（UBO/OSTART/WATCH/TASK-SET）。
+- **记录钩子**：
+  - `Task.setMiuiFreeformMode(IZZ)` arg0 是 MIUI freeformMode 枚举（进小窗=1），**不是 5**；改判调用后 `getWindowingMode()==5`。
+  - **IME 弹起不写**：`isImeShowing()` 链路（Task→DisplayContent→getInsetsStateController→getImeSourceProvider，3.0/4.0 都有）+ 4.0 `adjustFrameForImeInFreeform` 钩子；弹起中/收起后 1.5s 内拒写位置与缩放。
+  - **位置判定提速**：UP 首判 300ms；几何静止 ≥250ms 才落定；抬手后 3s 内到达的最终 bounds 重排判定；与记忆相同不写。
+  - **关闭守卫**：挂 `onPreExitFreeform / onExitFreeform` 记 `closingTasks`(TTL 3s) + 查 `Task.isMiuiFreeformExiting()`；
+    MFFS onStartActivity 记 `birthAt`（出生 800ms 内不写）；关闭中 cancel 判定/缩放写。
+  - 真机：拖动 253ms 落盘 ✅；底部短快上划关闭不写、记忆不变 ✅；键盘弹出记忆不变 ✅。
+  - 默认矩形防覆盖（fix196e）：新值==默认矩形且记忆已有不同值 ⇒ 拒写（保留原记忆）。
+
 ## ★ 小窗圆角（fix163 后的现状）
 - 圆角 = SF 图层 `roundedCorner`；小窗稳定值 **67.1429 = 47/0.70**（47px=18dp），补间由 SystemUI folme 每帧写 `setCornerRadius(leash, r/scale)`。
 - ★ fix144：**直角主要是我们自己的 BirthHook 造成的**（出生即最终尺寸 ⇒ 尺寸不动、只有圆角 0→67 补间，直角就露出来了）。

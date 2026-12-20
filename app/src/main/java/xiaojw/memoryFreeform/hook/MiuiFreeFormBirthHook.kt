@@ -137,9 +137,11 @@ object MiuiFreeFormBirthHook {
         @Volatile var inst = 0
         val calls = AtomicInteger()
         val applied = AtomicInteger()
+        /** ★ fix196f：参数里取不到包名的次数 —— 区分"钩子没被调用"和"调用了但认不出包"。 */
+        val noPkg = AtomicInteger()
         @Volatile var skip = "-"
         override fun toString() =
-            "inst=$inst calls=${calls.get()} applied=${applied.get()} skip=$skip"
+            "inst=$inst calls=${calls.get()} applied=${applied.get()} nopkg=${noPkg.get()} skip=$skip"
     }
 
     private val stats = ConcurrentHashMap<String, Stat>()
@@ -151,6 +153,28 @@ object MiuiFreeFormBirthHook {
 
     /** after 记下"这次要覆盖"，供写 state 用（每个线程独立，防并发串味）。 */
     private val armed = ThreadLocal<IntArray>()
+
+    /**
+     * ★ fix196c：**最近 40 次「带包名」的启动尝试**（环形）。
+     *
+     * 为什么需要它：`last/skip` 只保留最后一次，而系统启动很热 —— 工具栏开完小窗，紧接着
+     * 切回别的 App 就会把 `skip` 冲成别的包（真机上出现过 `last=...workbuddy` 把酷安的
+     * 失败原因盖掉）。这条环把「包名 / 是否 freeform / 目标矩形 / 最终去向」逐次记下来，
+     * 一次工具栏操作就能看清是哪一步被拒。
+     */
+    private val launchTrace = java.util.ArrayDeque<String>()
+
+    private fun traceLaunch(pkg: String, target: Target?, ff: Boolean, reason: String) {
+        runCatching {
+            val ts = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                .format(java.util.Date())
+            val r = target?.let { "${it.l},${it.t},${it.r},${it.b}" } ?: "-"
+            synchronized(launchTrace) {
+                launchTrace.addLast("$ts pkg=$pkg ff=$ff t=$r -> $reason")
+                while (launchTrace.size > 40) launchTrace.removeFirst()
+            }
+        }
+    }
 
     /** 目标来源：① App 启动脚本写的 `birth_target`（带 done、60s TTL）；② 持久记忆文件；
      *  ③ ★ fix124：学得的「系统默认几何」（无记忆 + 自启动时兜底，见 HookContract）。 */
@@ -233,12 +257,15 @@ object MiuiFreeFormBirthHook {
 
         val pkg = pkgOf(param.args)
         if (pkg.isNullOrEmpty()) {
+            stat.noPkg.incrementAndGet()
             skip(stat, site, "no-pkg")
             return
         }
         val t = targetFor(pkg, param.args)
+        val ff = isFreeform(param.args)
         if (t == null) {
             skip(stat, site, "no-target($pkg)")
+            traceLaunch(pkg, null, ff, "no-target")
             return
         }
         // ★ fix63：**这个包屏幕上已经有一个 freeform 小窗** ⇒ 这次是"恢复 / 挂起后点开"，
@@ -246,12 +273,15 @@ object MiuiFreeFormBirthHook {
         //   这条就是"点一下小窗，尺寸/位置突然跳回去"的直接原因（真机实测见方法注释）。
         if (isResumingExisting(param.args)) {
             skip(stat, site, "已存在小窗(恢复)不压几何")
+            traceLaunch(pkg, t, ff, "resume")
             return
         }
-        if (!isFreeform(param.args)) {
+        if (!ff) {
             skip(stat, site, "not-freeform")
+            traceLaunch(pkg, t, false, "not-ff")
             return
         }
+        traceLaunch(pkg, t, true, "apply:${site.label}")
 
         lastPkg = pkg
         armed.set(intArrayOf(t.l, t.t, t.r, t.b))
@@ -368,7 +398,27 @@ object MiuiFreeFormBirthHook {
         }
     }
 
-    /** 找参数里最后一个 `LaunchParamsController$LaunchParams`（= outParams），写 mBounds。 */
+    /**
+     * 找参数里最后一个 `LaunchParamsController$LaunchParams`（= outParams），写 mBounds。
+     *
+     * ★ fix196：**4.0 上必须同时置 `mBoundsSet = true`，否则整个矩形被系统丢掉。**
+     *
+     * 4.0 的 `LaunchParams` 比 3.0 多了两个布尔字段（`mBoundsSet` / `mBoundsSetFromOptions`，
+     * 3.0 的 dex 里没有）。反编译 `LaunchParamsController.layoutTask` 原文是：
+     *
+     * ```
+     * calculate(...)
+     * if (mTmpParams.mBounds.isEmpty()) goto fallback;
+     * if (!mTmpParams.mBoundsSet) { continueWindowLayout(); return false; }  // ← 直接放弃
+     * task.setBounds(mTmpParams.mBounds);
+     * ```
+     *
+     * 即：4.0 用 `mBoundsSet` 表示"这次启动确实有明确的 bounds"。只改 `mBounds`、不置这个位，
+     * 系统就认为没设过几何 ⇒ 我们注入的矩形被丢掉，窗口落回默认位置 ——
+     * 真机表现正是「小窗打开的位置没有用上之前保存的位置」。
+     * 3.0 没有这个字段，[XposedHelpers.setBooleanField] 会抛异常，被 runCatching 吞掉，
+     * 3.0 的行为与 fix195 完全一致。
+     */
     private fun applyToLaunchParams(args: Array<Any?>, rect: Rect): Boolean {
         val target = args.lastOrNull { it != null && it.javaClass.name.endsWith("LaunchParams") }
             ?: return false
@@ -376,12 +426,23 @@ object MiuiFreeFormBirthHook {
         if (bounds !is Rect) return false
         bounds.set(rect)
         runCatching { XposedHelpers.setIntField(target, "mWindowingMode", FREEFORM_MODE) }
+        runCatching { XposedHelpers.setBooleanField(target, "mBoundsSet", true) }
         return true
     }
 
     // ---------------------------------------------------------------- 判定
 
-    /** 从 Task / ActivityRecord 参数里取包名（哪个有取哪个）。 */
+    /**
+     * 从启动参数里取包名（Task / ActivityRecord 哪个有取哪个）。
+     *
+     * ★ fix196：4.0 上 `addLaunchFreeformActivityOptionIfNeed` 的调用量大涨（真机
+     * `calls=919 applied=1 skip=no-pkg`，3.0 是 `calls=74 applied=51`）——4.0 在
+     * **ActivityRecord 还没建出来**的时候就调它了，前两道全落空。这里补两道 4.0 可用的兜底
+     * （4.0 自己的代码也是这么取的，见 `miui-services` 里 `Intent.getComponent()` →
+     * `Intent.getPackage()` 那段）：
+     *  ③ `ActivityRecord.info.packageName`（ActivityInfo，公开字段）；
+     *  ④ 参数里的 `Intent`：`getComponent().getPackageName()` → `getPackage()`。
+     */
     private fun pkgOf(args: Array<Any?>): String? {
         for (a in args) {
             val n = a?.javaClass?.name ?: continue
@@ -394,7 +455,22 @@ object MiuiFreeFormBirthHook {
                 val p2 = runCatching { XposedHelpers.callMethod(c, "getPackageName") as? String }
                     .getOrNull()
                 if (!p2.isNullOrEmpty()) return p2
+                val info = runCatching { XposedHelpers.getObjectField(a, "info") }.getOrNull()
+                val p3 = runCatching { XposedHelpers.getObjectField(info, "packageName") as? String }
+                    .getOrNull()
+                if (!p3.isNullOrEmpty()) return p3
             }
+        }
+        // ★ fix196：Intent 兜底（只在前面都拿不到时用，避免把"调用方包名"当成目标包）。
+        for (a in args) {
+            if (a == null || a.javaClass.name != "android.content.Intent") continue
+            val comp = runCatching { XposedHelpers.callMethod(a, "getComponent") }.getOrNull()
+            val p1 = runCatching { XposedHelpers.callMethod(comp, "getPackageName") as? String }
+                .getOrNull()
+            if (!p1.isNullOrEmpty()) return p1
+            val p2 = runCatching { XposedHelpers.callMethod(a, "getPackage") as? String }
+                .getOrNull()
+            if (!p2.isNullOrEmpty()) return p2
         }
         return null
     }
@@ -446,13 +522,32 @@ object MiuiFreeFormBirthHook {
         for (a in args) {
             val n = a?.javaClass?.name ?: continue
             if (n == "com.android.server.wm.Task") {
-                if (isFreeformTask(a)) return true
+                if (isLiveFreeformTask(a)) return true
             } else if (n.endsWith("ActivityRecord")) {
                 val t = runCatching { XposedHelpers.callMethod(a, "getTask") }.getOrNull() ?: continue
-                if (isFreeformTask(t)) return true
+                if (isLiveFreeformTask(t)) return true
             }
         }
         return false
+    }
+
+    /**
+     * ★ fix196b：**「恢复」只放过真正活着的小窗**（freeform **且可见**）。
+     *
+     * 4.0 上关掉小窗后 task **仍然保持 mode=5**（只是 visible=false），和 3.0 的
+     * "mode→fullscreen + 隐藏"不一样。原来只判 mode，于是第二次从工具栏打开时：
+     *  - 任务被判成「已存在小窗(恢复)」→ 跳过压几何；
+     *  - 系统用自己那套几何（默认矩形）把它摆回来 → 用户看到"第二次又回默认位置"。
+     * 真机实证（01:29）：第一次命中 `200,700`，第二次 `skip=已存在小窗(恢复)不压几何`
+     * 且 bounds 变成默认 `162,261,1242,1989`。
+     *
+     * 现在：可见 = 真的在看这个窗，跳过（fix63 语义，不许跳回去）；不可见 = 隐藏态要重新
+     * 摆出来，必须重新压记忆几何。`isVisible` 读不到时按"可见"处理（保守）。
+     */
+    private fun isLiveFreeformTask(t: Any?): Boolean {
+        if (t == null || !isFreeformTask(t)) return false
+        val vis = runCatching { XposedHelpers.callMethod(t, "isVisible") as? Boolean }.getOrNull()
+        return vis ?: true
     }
 
     /** 这个 `Task` 是不是 freeform。拿不到（反射失败 / task 为 null）一律按"不是"。 */
@@ -509,7 +604,12 @@ object MiuiFreeFormBirthHook {
         val now = System.currentTimeMillis()
         // ★ fix164：屏幕尺寸在**最前面**取一次（[displaySize] 有 2s 缓存，三个来源共用
         //   同一份），免得 birth_target 那一路为了收边再读一遍。
-        val size = displaySize(args)
+        // ★ fix196b：**必须带 `systemScreenSize()` 兜底**。4.0 从系统工具栏（侧边栏）拉起时，
+        //   `onCalculate` 这一帧里可能没有可用的 Task/DisplayInfo，[displaySize] 返回 null；
+        //   下面记忆分支的门槛是 `size != null`，一 null 就直接判"没记忆"→ 窗口落默认位置
+        //   （真机实证：工具栏开酷安落 `428,854`，而记忆是 `171,939,1251,2667`，
+        //   `birth.state` 记 `skip=no-target` / `memskip=default:not-self-launch`）。
+        val size = displaySize(args) ?: systemScreenSize()
 
         val raw = if (now - cachedAt > READ_INTERVAL_MS) {
             cachedAt = now
@@ -585,6 +685,9 @@ object MiuiFreeFormBirthHook {
             } else if (rect != null) {
                 memSkip = "$key:not-fit(${size?.get(0) ?: 0}x${size?.get(1) ?: 0})"
             }
+        } else {
+            // ★ fix196b：区分"没有记忆"和"有记忆但用不了"，排查工具栏说不清的那一类。
+            memSkip = "${HookContract.memoryKey(pkg, landscape)}:no-mem"
         }
 
         // ★ fix79：记忆统一一份 —— 旧「侧边独立记忆」（SB 文件）已废弃，主文件里就是全部记忆
@@ -611,7 +714,10 @@ object MiuiFreeFormBirthHook {
                 size
             )
         } else if (drect != null) {
-            memSkip = if (!HookContract.selfLaunchFresh(pkg)) "default:not-self-launch" else "default:not-fit"
+            // ★ fix196b：**追加而不是覆盖** —— 以前这里会把上面记忆通道的失败原因冲掉，
+            //   只剩一句 `default:not-self-launch`，根本看不出是"没记忆"还是"屏幕尺寸为空"。
+            val why = if (!HookContract.selfLaunchFresh(pkg)) "default:not-self-launch" else "default:not-fit"
+            memSkip = if (memSkip == "-" || memSkip.isEmpty()) why else "$memSkip|$why"
         }
         return null
     }
@@ -709,7 +815,10 @@ object MiuiFreeFormBirthHook {
     private fun displaySize(args: Array<Any?>): IntArray? {
         val now = System.currentTimeMillis()
         if (now - dispAt < DISP_TTL_MS) return dispSize
-        val v = runCatching { readDisplaySize(args) }.getOrNull()
+        // ★ fix196b：读不到就退 [systemScreenSize]（`Resources.getSystem()`，system_server
+        //   恒可用）。**绝不把 null 缓存 2 秒** —— 工具栏拉起那一帧读不到 Task/DisplayInfo，
+        //   一次 null 会让随后 2 秒内所有启动都判成"没屏幕尺寸 → 没记忆"。
+        val v = runCatching { readDisplaySize(args) }.getOrNull() ?: systemScreenSize()
         dispAt = now
         dispSize = v
         return v
@@ -790,6 +899,11 @@ object MiuiFreeFormBirthHook {
                     sb.append("memskip=$memSkip\n")
                     for (s in SITES) {
                         sb.append("${s.label} ${stats[s.label] ?: Stat()}\n")
+                    }
+                    // ★ fix196c：逐次启动记录（环形 40 条），工具栏等说不清的链路靠它定位。
+                    sb.append("--- recent launches ---\n")
+                    synchronized(launchTrace) {
+                        for (l in launchTrace) sb.append(l).append('\n')
                     }
                     val f = File(HookContract.BIRTH_STATE_PATH)
                     val tmp = File(HookContract.BIRTH_STATE_PATH + ".tmp")
