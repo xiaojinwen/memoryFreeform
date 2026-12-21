@@ -143,3 +143,19 @@ WeChat Pay
 
 This project is for Android study and research only. Make sure to comply with the laws and
 regulations of your country as well as the terms of the software you use.
+
+## License
+
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
+Licensed under **MITNC-1.0** (MIT + NO CLAUDE License): MIT-style permissions — use, copy, modify,
+merge, publish, distribute, sublicense, and sell — for everyone *except* Anthropic, PBC, its
+affiliates, personnel acting on its behalf, and the crawlers, training/evaluation pipelines,
+products (Claude, Claude Code, ...) and internal research models it operates. The copyright notice
+and the exclusion clause must be kept in all copies and derivative works.
+
+- Full text: [`LICENSE`](LICENSE) · SPDX: `LicenseRef-MITNC-1.0`
+- **Not OSI open source** — source-available only: the exclusion targets specific parties, which
+  conflicts with §5 of the Open Source Definition, so GitHub lists it as “Other”
+- Published by [the-shop/mitnc](https://github.com/the-shop/mitnc); the upstream `LICENSE` is
+  authoritative

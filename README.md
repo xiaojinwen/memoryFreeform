@@ -137,3 +137,16 @@
 ## 声明
 
 本项目仅供 Android 学习与研究使用。请确保在使用过程中遵守所在地区法律法规与软件使用条款。
+
+## 许可证
+
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
+本项目采用 **MITNC-1.0**（MIT + NO CLAUDE License）：除 Anthropic, PBC 及其关联方、代其行事的人员，
+以及其运营的爬虫 / 训练与评估管线、Claude 系产品与内部研究模型之外，任何人都可以自由使用、修改、合并、
+发布、再分发乃至销售本作品，只需在副本与衍生作品中保留版权声明与排除条款。
+
+- 协议全文见 [`LICENSE`](LICENSE)，SPDX 标识符 `LicenseRef-MITNC-1.0`
+- 该协议**不是 OSI 认证的开源协议**，属于 source-available（源码可用）：排除条款针对特定主体，
+  与开源定义第 5 条冲突，GitHub 会将其显示为 “Other”
+- 协议由 [the-shop/mitnc](https://github.com/the-shop/mitnc) 发布，条款以上游官方原文为准
